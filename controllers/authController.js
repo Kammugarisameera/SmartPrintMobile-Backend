@@ -59,11 +59,23 @@ exports.login = async (req, res) => {
   try {
     const { username, password } = req.body;
 
+    if (!username || !password) {
+      return res.status(400).json({
+        message: "Please enter username and password."
+      });
+    }
+
     const user = await User.findOne({
       username: String(username || "").toLowerCase()
     }).select("+passwordHash");
 
-    if (!user || !user.isActive) {
+    if (!user) {
+      return res.status(401).json({
+        message: "You don't have an account. Please register."
+      });
+    }
+
+    if (!user.isActive) {
       return res.status(401).json({
         message: "Invalid username or password"
       });
@@ -76,7 +88,7 @@ exports.login = async (req, res) => {
 
     if (!valid) {
       return res.status(401).json({
-        message: "Invalid username or password"
+        message: "Incorrect password. Please try again."
       });
     }
 

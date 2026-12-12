@@ -1,7 +1,8 @@
+
 {
-  "name": "backend",
+  "name": "smartprintbackend",
   "version": "1.0.0",
-  "description": "",
+  "description": "Smart Stationery Shop and Xerox Backend",
   "main": "server.js",
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
