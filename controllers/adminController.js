@@ -211,3 +211,87 @@ exports.verifyPickupOtp = async (req, res) => {
     pickedUpAt: order.pickedUpAt
   });
 };
+
+// Admin dashboard statistics (derived from real MongoDB records)
+exports.getDashboard = async (req, res) => {
+  const Product = require("../models/Product");
+  const [totalOrders, pendingOrders, completedOrders, totalProducts, totalCustomers, paidOrders] = await Promise.all([
+    Order.countDocuments(),
+    Order.countDocuments({ status: { $in: ["placed", "confirmed", "preparing"] } }),
+    Order.countDocuments({ status: "picked_up" }),
+    Product.countDocuments({ isActive: true }),
+    User.countDocuments({ role: "customer", isActive: true }),
+    Order.find({ paymentStatus: "paid" }).select("total")
+  ]);
+  const totalRevenue = paidOrders.reduce((sum, order) => sum + Number(order.total || 0), 0);
+  res.json({ totalOrders, pendingOrders, completedOrders, totalProducts, totalCustomers, totalRevenue });
+};
+
+// Registered customers with order counts
+exports.getCustomers = async (req, res) => {
+  const customers = await User.find({ role: "customer" })
+    .select("username mobile isActive createdAt")
+    .sort({ createdAt: -1 }).lean();
+  const counts = await Order.aggregate([
+    { $group: { _id: "$customer", orderCount: { $sum: 1 }, totalSpent: { $sum: { $cond: [{ $eq: ["$paymentStatus", "paid"] }, "$total", 0] } } } }
+  ]);
+  const byId = new Map(counts.map(x => [String(x._id), x]));
+  res.json(customers.map(customer => ({
+    ...customer,
+    orderCount: byId.get(String(customer._id))?.orderCount || 0,
+    totalSpent: byId.get(String(customer._id))?.totalSpent || 0
+  })));
+};
+
+// Orders containing at least one Xerox item
+exports.getXeroxOrders = async (req, res) => {
+  const orders = await Order.find({ "items.itemType": "xerox" })
+    .populate("customer", "username mobile")
+    .sort({ createdAt: -1 });
+  res.json(orders);
+};
+
+// Read-only payment history; payment state is set only by verified payment flow
+exports.getPayments = async (req, res) => {
+  const orders = await Order.find({ paymentProvider: { $ne: "none" } })
+    .populate("customer", "username mobile")
+    .select("customer total paymentStatus paymentProvider paymentId paymentOrderId createdAt")
+    .sort({ createdAt: -1 });
+  res.json(orders);
+};
+
+// Current stock from active products
+exports.getInventory = async (req, res) => {
+  const Product = require("../models/Product");
+  const products = await Product.find({ isActive: true })
+    .select("name price stock isActive updatedAt")
+    .sort({ stock: 1, name: 1 });
+  res.json(products);
+};
+
+// Sales report based on paid orders only
+exports.getReports = async (req, res) => {
+  const paid = await Order.find({ paymentStatus: "paid" }).select("total createdAt items");
+  const now = new Date();
+  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const startWeek = new Date(startToday);
+  startWeek.setDate(startToday.getDate() - 6);
+  const startMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+  const sum = list => list.reduce((total, order) => total + Number(order.total || 0), 0);
+  const today = paid.filter(o => o.createdAt >= startToday);
+  const week = paid.filter(o => o.createdAt >= startWeek);
+  const month = paid.filter(o => o.createdAt >= startMonth);
+  const allOrders = await Order.find().select("status items");
+  const xeroxRevenue = paid.reduce((total, order) => {
+    const xerox = (order.items || []).filter(item => item.itemType === "xerox");
+    return total + xerox.reduce((s, item) => s + Number(item.unitPrice || 0) * Number(item.quantity || 1), 0);
+  }, 0);
+  res.json({
+    totalRevenue: sum(paid), todayRevenue: sum(today), weeklyRevenue: sum(week), monthlyRevenue: sum(month),
+    totalOrders: allOrders.length,
+    completedOrders: allOrders.filter(o => o.status === "picked_up").length,
+    cancelledOrders: allOrders.filter(o => o.status === "cancelled").length,
+    xeroxRevenue
+  });
+};
+
