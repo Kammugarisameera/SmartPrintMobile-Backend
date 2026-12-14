@@ -20,8 +20,32 @@ async function createPaymentOrder(amount, receipt) {
   return razorpay.orders.create({
     amount: Math.round(amount * 100),
     currency: "INR",
-    receipt
+    receipt,
+    payment_capture: true
   });
+}
+
+// Find a payment that already succeeded for this Razorpay order
+async function findSuccessfulPayment(paymentOrderId) {
+  const razorpay = getRazorpay();
+  const payments = await razorpay.orders.fetchPayments(paymentOrderId);
+
+  return payments.items.find((payment) =>
+    ["authorized", "captured"].includes(payment.status)
+  );
+}
+
+// Razorpay API errors are plain objects, not Error instances
+function getPaymentErrorMessage(error) {
+  if (error.error && error.error.description) {
+    return `Razorpay: ${error.error.description}`;
+  }
+
+  if (error instanceof Error && !(error instanceof TypeError)) {
+    return error.message;
+  }
+
+  return "Unable to reach Razorpay. Please try again.";
 }
 
 function verifyPaymentSignature(orderId, paymentId, signature) {
@@ -41,5 +65,7 @@ function verifyPaymentSignature(orderId, paymentId, signature) {
 
 module.exports = {
   createPaymentOrder,
+  findSuccessfulPayment,
+  getPaymentErrorMessage,
   verifyPaymentSignature
 };

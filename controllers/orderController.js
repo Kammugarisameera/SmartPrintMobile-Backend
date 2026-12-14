@@ -4,11 +4,38 @@ const Product = require("../models/Product");
 
 const {
   createPaymentOrder,
+  findSuccessfulPayment,
+  getPaymentErrorMessage,
   verifyPaymentSignature
 } = require("../services/paymentService");
 
 const BW_PRICE = Number(process.env.XEROX_BW_PRICE || 2);
 const COLOR_PRICE = Number(process.env.XEROX_COLOR_PRICE || 10);
+
+// Mark as paid and reduce stock. Runs only once per order,
+// even if the same payment is confirmed more than once.
+async function markOrderPaid(order, paymentId) {
+  const result = await Order.updateOne(
+    { _id: order._id, paymentStatus: { $ne: "paid" } },
+    { paymentStatus: "paid", paymentId }
+  );
+
+  if (result.modifiedCount === 0) return;
+
+  for (const item of order.items) {
+    if (item.itemType !== "product") continue;
+
+    const reduced = await Product.updateOne(
+      { _id: item.product, stock: { $gte: item.quantity } },
+      { $inc: { stock: -item.quantity } }
+    );
+
+    // Already paid, so use up whatever stock is left
+    if (reduced.modifiedCount === 0) {
+      await Product.updateOne({ _id: item.product }, { stock: 0 });
+    }
+  }
+}
 
 // Create pickup order
 exports.createOrder = async (req, res) => {
@@ -153,24 +180,51 @@ exports.createPayment = async (req, res) => {
       });
     }
 
-    const paymentOrder = await createPaymentOrder(
-      order.total,
-      order._id.toString()
-    );
+    let paymentOrder;
 
-    order.paymentProvider = "razorpay";
-    order.paymentOrderId = paymentOrder.id;
+    if (order.paymentOrderId) {
+      // An earlier attempt may have been paid without being confirmed
+      const payment = await findSuccessfulPayment(order.paymentOrderId);
 
-    await order.save();
+      if (payment) {
+        await markOrderPaid(order, payment.id);
+
+        return res.json({
+          message: "Payment already completed",
+          paymentStatus: "paid"
+        });
+      }
+
+      // Reuse it, so one order can never be paid twice
+      paymentOrder = {
+        id: order.paymentOrderId,
+        amount: Math.round(order.total * 100),
+        currency: "INR"
+      };
+    } else {
+      paymentOrder = await createPaymentOrder(
+        order.total,
+        order._id.toString()
+      );
+
+      order.paymentProvider = "razorpay";
+      order.paymentOrderId = paymentOrder.id;
+
+      await order.save();
+    }
 
     res.json({
       key: process.env.RAZORPAY_KEY_ID,
-      paymentOrder
+      paymentOrder,
+      customer: {
+        name: req.user.username,
+        contact: req.user.mobile
+      }
     });
 
   } catch (error) {
     res.status(500).json({
-      message: error.message
+      message: getPaymentErrorMessage(error)
     });
   }
 };
@@ -195,13 +249,10 @@ exports.verifyPayment = async (req, res) => {
       });
     }
 
-    if (order.paymentStatus === "paid") {
-      return res.status(400).json({
-        message: "Order is already paid"
-      });
-    }
-
-    if (order.paymentOrderId !== razorpay_order_id) {
+    if (
+      !order.paymentOrderId ||
+      order.paymentOrderId !== razorpay_order_id
+    ) {
       return res.status(400).json({
         message: "Payment order mismatch"
       });
@@ -214,23 +265,22 @@ exports.verifyPayment = async (req, res) => {
     );
 
     if (!valid) {
-      order.paymentStatus = "failed";
-      await order.save();
+      await Order.updateOne(
+        { _id: order._id, paymentStatus: { $ne: "paid" } },
+        { paymentStatus: "failed" }
+      );
 
       return res.status(400).json({
         message: "Payment verification failed"
       });
     }
 
-    order.paymentStatus = "paid";
-    order.paymentId = razorpay_payment_id;
-
-    await order.save();
+    await markOrderPaid(order, razorpay_payment_id);
 
     res.json({
       message: "Payment verified successfully",
       orderId: order._id,
-      paymentStatus: order.paymentStatus
+      paymentStatus: "paid"
     });
 
   } catch (error) {
