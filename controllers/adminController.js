@@ -295,3 +295,13 @@ exports.getReports = async (req, res) => {
   });
 };
 
+
+
+// Admin catalogue: include active and inactive products for full stock management.
+exports.getAdminProducts = async (req, res) => {
+  const Product = require("../models/Product");
+  const products = await Product.find()
+    .sort({ createdAt: -1 })
+    .lean();
+  res.json(products);
+};

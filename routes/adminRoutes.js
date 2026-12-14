@@ -9,6 +9,7 @@ router.post("/setup", controller.createFirstAdmin);
 // Every route below requires a valid admin JWT.
 router.use(protect, authorize("admin"));
 router.get("/dashboard", controller.getDashboard);
+router.get("/products", controller.getAdminProducts);
 router.get("/orders", controller.getAllOrders);
 router.patch("/orders/:id/status", controller.updateOrderStatus);
 router.post("/orders/:id/verify-pickup-otp", controller.verifyPickupOtp);
