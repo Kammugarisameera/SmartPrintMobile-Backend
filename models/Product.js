@@ -31,6 +31,13 @@ const productSchema = new mongoose.Schema(
       default: ""
     },
 
+    // Category name. Older products have none and show under "Other".
+    category: {
+      type: String,
+      trim: true,
+      default: ""
+    },
+
     isActive: {
       type: Boolean,
       default: true

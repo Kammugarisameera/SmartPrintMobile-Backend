@@ -1,330 +1,226 @@
-
+const Cart = require("../models/Cart");
 const Order = require("../models/Order");
-const Product = require("../models/Product");
-
+const Upload = require("../models/Upload");
+const HttpError = require("../utils/httpError");
+const { generateOtp, hashOtp } = require("../services/otpService");
+const { cleanText, priceOrder } = require("../services/pricingService");
+const { findSuccessfulPayment } = require("../services/paymentService");
+const { notifyOrder } = require("../services/notificationService");
+const { markOrderPaid } = require("../services/orderService");
 const {
-  createPaymentOrder,
-  findSuccessfulPayment,
-  getPaymentErrorMessage,
-  verifyPaymentSignature
-} = require("../services/paymentService");
+  getOriginalName,
+  inspectUpload,
+  removeFile,
+  resolveFile
+} = require("../services/fileService");
+const { findMyOrder } = require("./paymentController");
 
-const BW_PRICE = Number(process.env.XEROX_BW_PRICE || 2);
-const COLOR_PRICE = Number(process.env.XEROX_COLOR_PRICE || 10);
+const OTP_LIFETIME = 24 * 60 * 60 * 1000;
 
-// Mark as paid and reduce stock. Runs only once per order,
-// even if the same payment is confirmed more than once.
-async function markOrderPaid(order, paymentId) {
-  const result = await Order.updateOne(
-    { _id: order._id, paymentStatus: { $ne: "paid" } },
-    { paymentStatus: "paid", paymentId }
-  );
-
-  if (result.modifiedCount === 0) return;
-
-  for (const item of order.items) {
-    if (item.itemType !== "product") continue;
-
-    const reduced = await Product.updateOne(
-      { _id: item.product, stock: { $gte: item.quantity } },
-      { $inc: { stock: -item.quantity } }
-    );
-
-    // Already paid, so use up whatever stock is left
-    if (reduced.modifiedCount === 0) {
-      await Product.updateOne({ _id: item.product }, { stock: 0 });
-    }
+// Upload a document for Xerox or Fast Xerox
+exports.uploadDocument = async (req, res) => {
+  if (!req.file) {
+    throw new HttpError(400, "Please select a PDF or image");
   }
+
+  const pages = await inspectUpload(req.file);
+  const upload = await Upload.create({
+    owner: req.user._id,
+    fileUrl: `/uploads/${req.file.filename}`,
+    originalName: getOriginalName(req.file),
+    mimeType: req.file.mimetype,
+    size: req.file.size,
+    pages
+  });
+
+  res.status(201).json({
+    message: "File uploaded",
+    fileUrl: upload.fileUrl,
+    fileName: upload.originalName,
+    size: upload.size,
+    pages: upload.pages
+  });
+};
+
+// Delete a document that was removed before ordering
+exports.deleteUpload = async (req, res) => {
+  const fileUrl = String(req.body?.fileUrl || "");
+  const upload = await Upload.findOne({ fileUrl, owner: req.user._id });
+
+  if (!upload) throw new HttpError(404, "File not found");
+
+  const inUse =
+    (await Order.exists({ "items.fileUrl": fileUrl })) ||
+    (await Cart.exists({ "services.fileUrl": fileUrl }));
+
+  if (!inUse) {
+    await upload.deleteOne();
+    await removeFile(resolveFile(fileUrl));
+  }
+
+  res.json({ message: "File removed" });
+};
+
+// Items come from the request, or from the saved cart
+async function getRawItems(req) {
+  const { fromCart, items } = req.body || {};
+
+  if (!fromCart) return { rawItems: items, cart: null };
+
+  const cart = await Cart.findOne({ user: req.user._id }).lean();
+
+  if (!cart || (cart.items.length === 0 && !cart.services?.length)) {
+    throw new HttpError(400, "Your cart is empty");
+  }
+
+  return {
+    cart,
+    rawItems: [
+      ...cart.items.map((item) => ({
+        itemType: "product",
+        product: String(item.product),
+        quantity: item.quantity
+      })),
+      ...(cart.services || [])
+    ]
+  };
 }
+
+// Final prices, calculated without placing an order
+exports.quoteOrder = async (req, res) => {
+  const { rawItems } = await getRawItems(req);
+
+  res.json(await priceOrder(rawItems, req.user._id));
+};
 
 // Create pickup order
 exports.createOrder = async (req, res) => {
-  try {
-    const { items } = req.body;
+  const { rawItems, cart } = await getRawItems(req);
+  const priced = await priceOrder(rawItems, req.user._id);
+  const { expectedTotal, instructions } = req.body;
 
-    if (!Array.isArray(items) || items.length === 0) {
-      return res.status(400).json({
-        message: "Add at least one item"
-      });
-    }
-
-    const orderItems = [];
-    let subtotal = 0;
-
-    for (const item of items) {
-      const quantity = Number(item.quantity);
-
-      if (!Number.isInteger(quantity) || quantity < 1) {
-        return res.status(400).json({
-          message: "Invalid item quantity"
-        });
-      }
-
-      if (item.itemType === "product") {
-        const product = await Product.findOne({
-          _id: item.product,
-          isActive: true
-        });
-
-        if (!product || product.stock < quantity) {
-          return res.status(400).json({
-            message: "Product unavailable or insufficient stock"
-          });
-        }
-
-        orderItems.push({
-          product: product._id,
-          itemType: "product",
-          name: product.name,
-          quantity,
-          unitPrice: product.price
-        });
-
-        subtotal += product.price * quantity;
-
-      } else if (item.itemType === "xerox") {
-        const pages = Number(item.pages);
-        const copies = Number(item.copies || 1);
-        const color =
-          item.color === "color" ? "color" : "black_white";
-        const sides =
-          item.sides === "double" ? "double" : "single";
-
-        if (
-          !item.fileUrl ||
-          !Number.isInteger(pages) ||
-          pages < 1 ||
-          pages > 500 ||
-          !Number.isInteger(copies) ||
-          copies < 1 ||
-          copies > 20
-        ) {
-          return res.status(400).json({
-            message: "Valid Xerox file, pages and copies are required"
-          });
-        }
-
-        const rate =
-          color === "color" ? COLOR_PRICE : BW_PRICE;
-
-        const billablePages =
-          sides === "double" ? Math.ceil(pages / 2) : pages;
-
-        const unitPrice = rate * billablePages;
-
-        orderItems.push({
-          itemType: "xerox",
-          name: "Xerox / Printing",
-          quantity: copies,
-          unitPrice,
-          fileUrl: item.fileUrl,
-          printOptions: {
-            pages,
-            copies,
-            color,
-            sides
-          }
-        });
-
-        subtotal += unitPrice * copies;
-
-      } else {
-        return res.status(400).json({
-          message: "Invalid item type"
-        });
-      }
-    }
-
-    const order = await Order.create({
-      customer: req.user._id,
-      items: orderItems,
-      subtotal,
-      total: subtotal
-    });
-
-    res.status(201).json({
-      message: "Order created. Complete payment to confirm it.",
-      order
-    });
-
-  } catch (error) {
-    res.status(400).json({
-      message: error.message
-    });
+  if (expectedTotal !== undefined && Number(expectedTotal) !== priced.total) {
+    throw new HttpError(
+      409,
+      "Prices have changed. Please review your order and try again."
+    );
   }
-};
 
-// Create Razorpay payment order
-exports.createPayment = async (req, res) => {
-  try {
-    const order = await Order.findOne({
-      _id: req.params.id,
-      customer: req.user._id
-    });
-
-    if (!order) {
-      return res.status(404).json({
-        message: "Order not found"
-      });
-    }
-
-    if (order.status === "cancelled") {
-      return res.status(400).json({
-        message: "Cancelled order cannot be paid"
-      });
-    }
-
-    if (order.paymentStatus === "paid") {
-      return res.status(400).json({
-        message: "Order is already paid"
-      });
-    }
-
-    let paymentOrder;
-
-    if (order.paymentOrderId) {
-      // An earlier attempt may have been paid without being confirmed
-      const payment = await findSuccessfulPayment(order.paymentOrderId);
-
-      if (payment) {
-        await markOrderPaid(order, payment.id);
-
-        return res.json({
-          message: "Payment already completed",
-          paymentStatus: "paid"
-        });
-      }
-
-      // Reuse it, so one order can never be paid twice
-      paymentOrder = {
-        id: order.paymentOrderId,
-        amount: Math.round(order.total * 100),
-        currency: "INR"
-      };
-    } else {
-      paymentOrder = await createPaymentOrder(
-        order.total,
-        order._id.toString()
-      );
-
-      order.paymentProvider = "razorpay";
-      order.paymentOrderId = paymentOrder.id;
-
-      await order.save();
-    }
-
-    res.json({
-      key: process.env.RAZORPAY_KEY_ID,
-      paymentOrder,
-      customer: {
-        name: req.user.username,
-        contact: req.user.mobile
-      }
-    });
-
-  } catch (error) {
-    res.status(500).json({
-      message: getPaymentErrorMessage(error)
-    });
-  }
-};
-
-// Verify Razorpay payment
-exports.verifyPayment = async (req, res) => {
-  try {
-    const {
-      razorpay_order_id,
-      razorpay_payment_id,
-      razorpay_signature
-    } = req.body;
-
-    const order = await Order.findOne({
-      _id: req.params.id,
-      customer: req.user._id
-    });
-
-    if (!order) {
-      return res.status(404).json({
-        message: "Order not found"
-      });
-    }
-
-    if (
-      !order.paymentOrderId ||
-      order.paymentOrderId !== razorpay_order_id
-    ) {
-      return res.status(400).json({
-        message: "Payment order mismatch"
-      });
-    }
-
-    const valid = verifyPaymentSignature(
-      razorpay_order_id,
-      razorpay_payment_id,
-      razorpay_signature
+  if (cart) {
+    // Emptying the cart first stops a double tap from ordering twice
+    const emptied = await Cart.updateOne(
+      { _id: cart._id, updatedAt: cart.updatedAt },
+      { items: [], services: [] }
     );
 
-    if (!valid) {
-      await Order.updateOne(
-        { _id: order._id, paymentStatus: { $ne: "paid" } },
-        { paymentStatus: "failed" }
-      );
+    if (emptied.modifiedCount === 0) {
+      throw new HttpError(409, "Your cart has changed. Please review it again.");
+    }
+  }
 
-      return res.status(400).json({
-        message: "Payment verification failed"
-      });
+  let order;
+
+  try {
+    order = await Order.create({
+      customer: req.user._id,
+      items: priced.items,
+      subtotal: priced.subtotal,
+      urgentCharge: priced.urgentCharge,
+      isUrgent: priced.isUrgent,
+      total: priced.total,
+      instructions: cleanText(instructions)
+    });
+  } catch (error) {
+    if (cart) {
+      await Cart.updateOne(
+        { _id: cart._id },
+        { items: cart.items, services: cart.services || [] }
+      );
     }
 
-    await markOrderPaid(order, razorpay_payment_id);
-
-    res.json({
-      message: "Payment verified successfully",
-      orderId: order._id,
-      paymentStatus: "paid"
-    });
-
-  } catch (error) {
-    res.status(500).json({
-      message: error.message
-    });
+    throw error;
   }
+
+  await notifyOrder(order, "placed");
+
+  res.status(201).json({
+    message: "Order created. Complete payment to confirm it.",
+    order
+  });
 };
 
 // Get customer's orders
 exports.myOrders = async (req, res) => {
-  try {
-    const orders = await Order.find({
-      customer: req.user._id
-    }).sort({ createdAt: -1 });
-
-    res.json(orders);
-
-  } catch (error) {
-    res.status(500).json({
-      message: error.message
-    });
-  }
+  res.json(
+    await Order.find({ customer: req.user._id }).sort({ createdAt: -1 })
+  );
 };
 
 // Get one customer's order
 exports.getMyOrder = async (req, res) => {
-  try {
-    const order = await Order.findOne({
-      _id: req.params.id,
-      customer: req.user._id
-    });
+  res.json(await findMyOrder(req));
+};
 
-    if (!order) {
-      return res.status(404).json({
-        message: "Order not found"
-      });
+// Customers can cancel only before paying
+exports.cancelMyOrder = async (req, res) => {
+  const order = await findMyOrder(req);
+
+  if (order.paymentOrderId && order.paymentStatus !== "paid") {
+    let payment;
+
+    try {
+      payment = await findSuccessfulPayment(order.paymentOrderId);
+    } catch {
+      throw new HttpError(
+        409,
+        "Unable to check the payment status. Please try again."
+      );
     }
 
-    res.json(order);
-
-  } catch (error) {
-    res.status(400).json({
-      message: "Invalid order ID"
-    });
+    if (payment) await markOrderPaid(order._id, payment);
   }
+
+  const cancelled = await Order.findOneAndUpdate(
+    {
+      _id: order._id,
+      status: "placed",
+      paymentStatus: { $in: ["pending", "failed"] }
+    },
+    { status: "cancelled" },
+    { returnDocument: "after" }
+  );
+
+  if (!cancelled) {
+    throw new HttpError(
+      400,
+      "This order cannot be cancelled in the app. Please contact the shop."
+    );
+  }
+
+  await notifyOrder(cancelled, "cancelled");
+
+  res.json(cancelled);
+};
+
+// A new pickup OTP for the customer's own order. Only its hash is saved,
+// so the OTP is shown once and a new one replaces the old one.
+exports.createPickupOtp = async (req, res) => {
+  const otp = generateOtp();
+  const otpExpiresAt = new Date(Date.now() + OTP_LIFETIME);
+
+  const order = await Order.findOneAndUpdate(
+    {
+      _id: String(req.params.id),
+      customer: req.user._id,
+      status: "ready",
+      paymentStatus: "paid"
+    },
+    { pickupOtpHash: hashOtp(otp), otpExpiresAt, otpAttempts: 0 }
+  );
+
+  if (!order) {
+    throw new HttpError(400, "This order is not ready for pickup");
+  }
+
+  res.json({ otp, otpExpiresAt });
 };

@@ -4,7 +4,7 @@ require("dotenv").config();
 const express = require("express");
 const cors = require("cors");
 const helmet = require("helmet");
-const rateLimit = require("express-rate-limit");
+const { rateLimit } = require("express-rate-limit");
 const path = require("path");
 
 const connectDB = require("./config/db");
@@ -14,6 +14,10 @@ const productRoutes = require("./routes/productRoutes");
 const cartRoutes = require("./routes/cartRoutes");
 const orderRoutes = require("./routes/orderRoutes");
 const adminRoutes = require("./routes/adminRoutes");
+const notificationRoutes = require("./routes/notificationRoutes");
+const shopRoutes = require("./routes/shopRoutes");
+const { webhook } = require("./controllers/paymentController");
+const { describeSmsSetup } = require("./services/smsService");
 
 const {
   notFound,
@@ -21,6 +25,12 @@ const {
 } = require("./middleware/errorMiddleware");
 
 const app = express();
+
+// Behind a hosting proxy (Render, Railway, Nginx) set TRUST_PROXY=1.
+// Otherwise every user shares the proxy's address and one rate limit.
+if (process.env.TRUST_PROXY) {
+  app.set("trust proxy", Number(process.env.TRUST_PROXY));
+}
 
 // Security
 app.use(
@@ -40,6 +50,13 @@ app.use(
   })
 );
 
+// Razorpay signs the exact body, so this comes before the JSON parser
+app.post(
+  "/api/payments/webhook",
+  express.raw({ type: "*/*", limit: "1mb" }),
+  webhook
+);
+
 // Body parser
 app.use(express.json({ limit: "1mb" }));
 app.use(express.urlencoded({ extended: true }));
@@ -49,16 +66,20 @@ app.use(
   "/api",
   rateLimit({
     windowMs: 15 * 60 * 1000,
-    max: 200,
+    // Students on the college Wi-Fi can share one address
+    limit: 3000,
     standardHeaders: true,
     legacyHeaders: false,
+    // These have their own limit for each account
+    skip: (req) => req.path.startsWith("/notifications"),
   })
 );
 
-// Uploaded files
+// Product photos are public. Customer documents and academic records are
+// private and open only through /api/files.
 app.use(
-  "/uploads",
-  express.static(path.join(__dirname, "uploads"), {
+  "/uploads/products",
+  express.static(path.join(__dirname, "uploads", "products"), {
     dotfiles: "deny",
     index: false,
   })
@@ -78,6 +99,8 @@ app.use("/api/products", productRoutes);
 app.use("/api/cart", cartRoutes);
 app.use("/api/orders", orderRoutes);
 app.use("/api/admin", adminRoutes);
+app.use("/api/notifications", notificationRoutes);
+app.use("/api", shopRoutes);
 
 // Error handling
 app.use(notFound);
@@ -86,12 +109,13 @@ app.use(errorHandler);
 // Server
 const PORT = process.env.PORT || 5000;
 
-connectDB()
+const start = () => connectDB()
   .then(() => {
     app.listen(PORT, "0.0.0.0", () => {
       console.log("--------------------------------");
       console.log("SmartPrint Backend Started");
       console.log(`Server running on port ${PORT}`);
+      console.log(describeSmsSetup());
       console.log("Host: 0.0.0.0");
       console.log(`Health: http://localhost:${PORT}/api/health`);
       console.log("--------------------------------");
@@ -104,3 +128,7 @@ connectDB()
     );
     process.exit(1);
   });
+
+if (require.main === module) start();
+
+module.exports = app;

@@ -26,6 +26,12 @@ const userSchema = new mongoose.Schema(
       select: false
     },
 
+    // Tokens issued before this time stop working
+    passwordChangedAt: {
+      type: Date,
+      default: null
+    },
+
     role: {
       type: String,
       enum: ["customer", "admin"],

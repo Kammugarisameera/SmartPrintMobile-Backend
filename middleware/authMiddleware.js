@@ -13,10 +13,18 @@ async function protect(req, res, next) {
     const token = header.split(" ")[1];
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
 
-    const user = await User.findById(decoded.id);
+    const user = decoded.id ? await User.findById(decoded.id) : null;
 
     if (!user || !user.isActive) {
       return res.status(401).json({ message: "Account unavailable" });
+    }
+
+    // Tokens from before a password change are no longer valid
+    if (
+      user.passwordChangedAt &&
+      decoded.iat < Math.floor(user.passwordChangedAt.getTime() / 1000)
+    ) {
+      return res.status(401).json({ message: "Please login again" });
     }
 
     req.user = user;

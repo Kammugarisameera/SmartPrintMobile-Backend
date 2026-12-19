@@ -1,11 +1,11 @@
-
 const Razorpay = require("razorpay");
 const crypto = require("crypto");
+const HttpError = require("../utils/httpError");
 
 function getRazorpay() {
   if (!process.env.RAZORPAY_KEY_ID ||
       !process.env.RAZORPAY_KEY_SECRET) {
-    throw new Error("Razorpay keys are not configured");
+    throw new HttpError(503, "Razorpay keys are not configured");
   }
 
   return new Razorpay({
@@ -25,12 +25,17 @@ async function createPaymentOrder(amount, receipt) {
   });
 }
 
+// Every payment attempt made for a Razorpay order
+async function fetchPayments(paymentOrderId) {
+  const payments = await getRazorpay().orders.fetchPayments(paymentOrderId);
+  return payments.items;
+}
+
 // Find a payment that already succeeded for this Razorpay order
 async function findSuccessfulPayment(paymentOrderId) {
-  const razorpay = getRazorpay();
-  const payments = await razorpay.orders.fetchPayments(paymentOrderId);
+  const payments = await fetchPayments(paymentOrderId);
 
-  return payments.items.find((payment) =>
+  return payments.find((payment) =>
     ["authorized", "captured"].includes(payment.status)
   );
 }
@@ -41,31 +46,40 @@ function getPaymentErrorMessage(error) {
     return `Razorpay: ${error.error.description}`;
   }
 
-  if (error instanceof Error && !(error instanceof TypeError)) {
-    return error.message;
-  }
+  if (error instanceof HttpError) return error.message;
 
   return "Unable to reach Razorpay. Please try again.";
 }
 
-function verifyPaymentSignature(orderId, paymentId, signature) {
-  const body = `${orderId}|${paymentId}`;
-
+function matchesHmac(body, signature, secret) {
   const expected = crypto
-    .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+    .createHmac("sha256", secret)
     .update(body)
     .digest("hex");
 
   const a = Buffer.from(expected);
-  const b = Buffer.from(signature || "");
+  const b = Buffer.from(String(signature || ""));
 
   return a.length === b.length &&
     crypto.timingSafeEqual(a, b);
 }
 
+const verifyPaymentSignature = (orderId, paymentId, signature) =>
+  matchesHmac(
+    `${orderId}|${paymentId}`,
+    signature,
+    process.env.RAZORPAY_KEY_SECRET
+  );
+
+const verifyWebhookSignature = (rawBody, signature) =>
+  Boolean(process.env.RAZORPAY_WEBHOOK_SECRET) &&
+  matchesHmac(rawBody, signature, process.env.RAZORPAY_WEBHOOK_SECRET);
+
 module.exports = {
   createPaymentOrder,
+  fetchPayments,
   findSuccessfulPayment,
   getPaymentErrorMessage,
-  verifyPaymentSignature
+  verifyPaymentSignature,
+  verifyWebhookSignature
 };

@@ -1,140 +1,97 @@
-
 const Product = require("../models/Product");
+const HttpError = require("../utils/httpError");
+const { inspectUpload } = require("../services/fileService");
+
+const FIELDS = [
+  "name",
+  "description",
+  "price",
+  "stock",
+  "imageUrl",
+  "category",
+  "isActive"
+];
+
+const pickFields = (body) =>
+  Object.fromEntries(
+    FIELDS.filter((field) => body?.[field] !== undefined).map((field) => [
+      field,
+      body[field]
+    ])
+  );
+
+const checkStock = ({ stock }) => {
+  if (stock !== undefined && !Number.isInteger(Number(stock))) {
+    throw new HttpError(400, "Stock must be a whole number");
+  }
+};
 
 // Get all active products
 exports.getProducts = async (req, res) => {
-  try {
-    const products = await Product.find({
-      isActive: true
-    }).sort({ createdAt: -1 });
-
-    res.json(products);
-  } catch (error) {
-    res.status(500).json({
-      message: error.message
-    });
-  }
+  res.json(await Product.find({ isActive: true }).sort({ createdAt: -1 }));
 };
 
 // Get single product
 exports.getProduct = async (req, res) => {
-  try {
-    const product = await Product.findOne({
-      _id: req.params.id,
-      isActive: true
-    });
+  const product = await Product.findOne({
+    _id: req.params.id,
+    isActive: true
+  });
 
-    if (!product) {
-      return res.status(404).json({
-        message: "Product not found"
-      });
-    }
+  if (!product) throw new HttpError(404, "Product not found");
 
-    res.json(product);
-  } catch (error) {
-    res.status(400).json({
-      message: "Invalid product ID"
-    });
-  }
+  res.json(product);
 };
 
 // Create product (Admin only)
 exports.createProduct = async (req, res) => {
-  try {
-    const {
-      name,
-      description,
-      price,
-      stock,
-      imageUrl
-    } = req.body;
+  const fields = pickFields(req.body);
 
-    const product = await Product.create({
-      name,
-      description,
-      price,
-      stock,
-      imageUrl
-    });
+  checkStock(fields);
 
-    res.status(201).json({
-      message: "Product created successfully",
-      product
-    });
-  } catch (error) {
-    res.status(400).json({
-      message: error.message
-    });
-  }
+  res.status(201).json({
+    message: "Product created successfully",
+    product: await Product.create(fields)
+  });
 };
 
 // Update product (Admin only)
 exports.updateProduct = async (req, res) => {
-  try {
-    const allowed = [
-      "name",
-      "description",
-      "price",
-      "stock",
-      "imageUrl",
-      "isActive"
-    ];
+  const fields = pickFields(req.body);
 
-    const updates = {};
+  checkStock(fields);
 
-    for (const key of allowed) {
-      if (req.body[key] !== undefined) {
-        updates[key] = req.body[key];
-      }
-    }
+  const product = await Product.findByIdAndUpdate(req.params.id, fields, {
+    returnDocument: "after",
+    runValidators: true
+  });
 
-    const product = await Product.findByIdAndUpdate(
-      req.params.id,
-      updates,
-      {
-        new: true,
-        runValidators: true
-      }
-    );
+  if (!product) throw new HttpError(404, "Product not found");
 
-    if (!product) {
-      return res.status(404).json({
-        message: "Product not found"
-      });
-    }
-
-    res.json({
-      message: "Product updated successfully",
-      product
-    });
-  } catch (error) {
-    res.status(400).json({
-      message: error.message
-    });
-  }
+  res.json({
+    message: "Product updated successfully",
+    product
+  });
 };
 
 // Delete product (Soft delete)
 exports.deleteProduct = async (req, res) => {
-  try {
-    const product = await Product.findByIdAndUpdate(
-      req.params.id,
-      { isActive: false },
-      { new: true }
-    );
+  const product = await Product.findByIdAndUpdate(req.params.id, {
+    isActive: false
+  });
 
-    if (!product) {
-      return res.status(404).json({
-        message: "Product not found"
-      });
-    }
+  if (!product) throw new HttpError(404, "Product not found");
 
-    res.json({
-      message: "Product deactivated successfully"
-    });
-  } catch (error) {
-    res.status(400).json({
-      message: error.message
-    });
-  }
+  res.json({ message: "Product deactivated successfully" });
+};
+
+// Upload a product photo (Admin only)
+exports.uploadImage = async (req, res) => {
+  if (!req.file) throw new HttpError(400, "Please select an image");
+
+  await inspectUpload(req.file);
+
+  res.status(201).json({
+    imageUrl: `/uploads/products/${req.file.filename}`
+  });
 };

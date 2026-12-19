@@ -8,9 +8,14 @@ const orderItemSchema = new mongoose.Schema(
       ref: "Product",
       default: null
     },
+    record: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "AcademicRecord",
+      default: null
+    },
     itemType: {
       type: String,
-      enum: ["product", "xerox"],
+      enum: ["product", "xerox", "fast_xerox", "record"],
       required: true
     },
     name: {
@@ -27,7 +32,20 @@ const orderItemSchema = new mongoose.Schema(
       required: true,
       min: 0
     },
+    // Units really taken from stock. Less than quantity after a shortage.
+    stockTaken: {
+      type: Number,
+      min: 0
+    },
     fileUrl: {
+      type: String,
+      default: ""
+    },
+    fileName: {
+      type: String,
+      default: ""
+    },
+    instructions: {
       type: String,
       default: ""
     },
@@ -43,7 +61,18 @@ const orderItemSchema = new mongoose.Schema(
         type: String,
         enum: ["single", "double"],
         default: "single"
-      }
+      },
+      paperSize: {
+        type: String,
+        enum: ["A4", "A3"],
+        default: "A4"
+      },
+      binding: {
+        type: String,
+        enum: ["none", "spiral", "normal"],
+        default: "none"
+      },
+      pageRange: { type: String, default: "" }
     }
   },
   { _id: false }
@@ -69,6 +98,20 @@ const orderSchema = new mongoose.Schema(
       required: true,
       min: 0
     },
+    // Flat charge added once when the order contains Fast Xerox
+    urgentCharge: {
+      type: Number,
+      default: 0,
+      min: 0
+    },
+    isUrgent: {
+      type: Boolean,
+      default: false
+    },
+    instructions: {
+      type: String,
+      default: ""
+    },
     total: {
       type: Number,
       required: true,
@@ -92,6 +135,28 @@ const orderSchema = new mongoose.Schema(
       type: String,
       default: ""
     },
+    paymentMethod: {
+      type: String,
+      default: ""
+    },
+    paymentError: {
+      type: String,
+      default: ""
+    },
+    paidAt: {
+      type: Date,
+      default: null
+    },
+    // True while this order's products are taken out of stock
+    stockDeducted: {
+      type: Boolean,
+      default: false
+    },
+    // Paid, but a product sold out before the payment was confirmed
+    stockShortage: {
+      type: Boolean,
+      default: false
+    },
     status: {
       type: String,
       enum: [
@@ -108,6 +173,10 @@ const orderSchema = new mongoose.Schema(
       type: String,
       select: false
     },
+    otpAttempts: {
+      type: Number,
+      default: 0
+    },
     otpExpiresAt: {
       type: Date,
       default: null
@@ -121,5 +190,16 @@ const orderSchema = new mongoose.Schema(
     timestamps: true
   }
 );
+
+orderSchema.index({ customer: 1, createdAt: -1 });
+orderSchema.index({ paymentOrderId: 1 });
+
+// The OTP hash must never leave the server
+orderSchema.set("toJSON", {
+  transform: (doc, ret) => {
+    delete ret.pickupOtpHash;
+    return ret;
+  }
+});
 
 module.exports = mongoose.model("Order", orderSchema);
