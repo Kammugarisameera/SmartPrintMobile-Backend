@@ -17,7 +17,7 @@ const adminRoutes = require("./routes/adminRoutes");
 const notificationRoutes = require("./routes/notificationRoutes");
 const shopRoutes = require("./routes/shopRoutes");
 const { webhook } = require("./controllers/paymentController");
-const { describeSmsSetup } = require("./services/smsService");
+const { describeEmailSetup } = require("./services/emailService");
 
 const {
   notFound,
@@ -115,7 +115,7 @@ const start = () => connectDB()
       console.log("--------------------------------");
       console.log("SmartPrint Backend Started");
       console.log(`Server running on port ${PORT}`);
-      console.log(describeSmsSetup());
+      console.log(describeEmailSetup());
       console.log("Host: 0.0.0.0");
       console.log(`Health: http://localhost:${PORT}/api/health`);
       console.log("--------------------------------");

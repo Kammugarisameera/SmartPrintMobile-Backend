@@ -1,5 +1,5 @@
 // Runs against a temporary in-memory MongoDB. It never uses the database
-// in .env. Only Razorpay's network calls are replaced.
+// in .env. Only Razorpay, SMTP and Expo calls are replaced.
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
@@ -28,8 +28,31 @@ Object.assign(process.env, {
 const attempts = new Map();
 let created = 0;
 
+// Emails that the SMTP server would have received
+const mailbox = { sent: [], works: true, settings: [] };
+
 const load = Module._load;
 Module._load = function (request, ...rest) {
+  if (request === "nodemailer") {
+    return {
+      createTransport: (settings) => {
+        mailbox.settings.push(settings);
+
+        return {
+          sendMail: async (message) => {
+            if (!mailbox.works) {
+              throw Object.assign(new Error("Invalid login"), {
+                code: "EAUTH"
+              });
+            }
+            mailbox.sent.push(message);
+            return { messageId: `m${mailbox.sent.length}` };
+          }
+        };
+      }
+    };
+  }
+
   if (request !== "razorpay") return load.call(this, request, ...rest);
 
   return class {
@@ -74,10 +97,16 @@ async function api(method, url, { token, body, form, raw, headers } = {}) {
 const sign = (text, secret) =>
   crypto.createHmac("sha256", secret).update(text).digest("hex");
 
+// The mobile number is optional; older tests still give one
 const register = async (username, mobile) =>
   (
     await api("POST", "/api/auth/register", {
-      body: { username, mobile, password: "password1" }
+      body: {
+        username,
+        email: `${username.toLowerCase()}@test.example`,
+        ...(mobile ? { mobile } : {}),
+        password: "password1"
+      }
     })
   ).data.token;
 
@@ -121,6 +150,8 @@ let pen;
 before(async () => {
   database = await startTestDatabase();
   await mongoose.connect(database.uri);
+  // As the backend does when it starts
+  await require("../models/User").upgradeIndexes();
   server = app.listen(0);
   base = `http://127.0.0.1:${server.address().port}`;
 
@@ -158,12 +189,18 @@ after(async () => {
 });
 
 test("registration and login validation", async () => {
+  const email = "newuser@test.example";
   const bad = [
-    { username: "x1", mobile: "9000000009", password: "password1" },
-    { username: "newuser", mobile: "1234567890", password: "password1" },
-    { username: "newuser", mobile: "9000000009", password: "short" },
-    { username: "9000000002", mobile: "9000000009", password: "password1" },
-    { username: "newuser", mobile: { $ne: "" }, password: "password1" }
+    { username: "x1", email, password: "password1" },
+    { username: "newuser", password: "password1" },
+    { username: "newuser", email: "not-an-email", password: "password1" },
+    { username: "newuser", email: { $ne: "" }, password: "password1" },
+    { username: "newuser", email, password: "short" },
+    { username: "9000000002", email, password: "password1" },
+    { username: "new@user", email, password: "password1" },
+    // A mobile number is optional, but checked when an older app sends one
+    { username: "newuser", email, mobile: "1234567890", password: "password1" },
+    { username: "newuser", email, mobile: { $ne: "" }, password: "password1" }
   ];
 
   for (const body of bad) {
@@ -171,10 +208,14 @@ test("registration and login validation", async () => {
     assert.equal(result.status, 400, JSON.stringify(body));
   }
 
-  const duplicate = await api("POST", "/api/auth/register", {
-    body: { username: "ASHA", mobile: "9000000010", password: "password1" }
-  });
-  assert.equal(duplicate.status, 409);
+  for (const body of [
+    { username: "ASHA", email, password: "password1" },
+    { username: "newuser", email: "ASHA@test.example", password: "password1" },
+    { username: "newuser", email, mobile: "9000000002", password: "password1" }
+  ]) {
+    const duplicate = await api("POST", "/api/auth/register", { body });
+    assert.equal(duplicate.status, 409, JSON.stringify(body));
+  }
 
   const login = (username, password) =>
     api("POST", "/api/auth/login", { body: { username, password } });
@@ -828,14 +869,14 @@ test("orders saved by the earlier version still work", async () => {
 });
 
 // ---- Password reset and notifications ----
-// Only the SMS and Expo servers are replaced; our own code runs unchanged.
+// Only the SMTP and Expo servers are replaced; our own code runs unchanged.
 
 const User = require("../models/User");
 const Notification = require("../models/Notification");
 const PasswordReset = require("../models/PasswordReset");
 const PushToken = require("../models/PushToken");
 
-const outside = { sms: [], pushes: [], smsWorks: true, ticket: null };
+const outside = { pushes: [], ticket: null };
 const realFetch = globalThis.fetch;
 
 globalThis.fetch = async (url, options) => {
@@ -845,17 +886,6 @@ globalThis.fetch = async (url, options) => {
 
   const body = JSON.parse(options.body);
 
-  if (["www.fast2sms.com", "control.msg91.com"].includes(hostname)) {
-    outside.sms.push({ url: String(url), headers: options.headers, body });
-
-    return outside.smsWorks
-      ? Response.json({ return: true, type: "success" })
-      : Response.json(
-          { return: false, type: "error", status_code: 412 },
-          { status: 401 }
-        );
-  }
-
   assert.equal(hostname, "exp.host");
   outside.pushes.push(...body);
 
@@ -864,21 +894,36 @@ globalThis.fetch = async (url, options) => {
   });
 };
 
-const useFast2Sms = () =>
-  Object.assign(process.env, {
-    OTP_PROVIDER: "fast2sms",
-    FAST2SMS_API_KEY: "sms-key",
-    FAST2SMS_OTP_ID: "template"
-  });
+const SMTP = {
+  SMTP_HOST: "smtp.example.com",
+  SMTP_PORT: "587",
+  SMTP_USER: "shop@example.com",
+  SMTP_PASS: "smtp-password",
+  EMAIL_FROM: '"SmartPrint" <shop@example.com>'
+};
+const useSmtp = () => Object.assign(process.env, SMTP);
 
 const post = (path, body) => api("POST", `/api/auth/${path}`, { body });
-const lastOtp = () => outside.sms.at(-1).body.otp;
+const lastMail = () => mailbox.sent.at(-1);
+const lastOtp = () => lastMail().text.match(/\b(\d{6})\b/)[1];
 const wrongOtp = () => (lastOtp() === "111111" ? "222222" : "111111");
+const STRONG = "NewPass@123";
+
+const registerWithEmail = async (username, mobile, email) => {
+  const { status, data } = await post("register", {
+    username,
+    mobile,
+    email,
+    password: "password1"
+  });
+  assert.equal(status, 201);
+  return data.token;
+};
 
 // Let the resend cooldown pass
-const passCooldown = (mobile) =>
+const passCooldown = (email) =>
   PasswordReset.updateOne(
-    { mobile },
+    { email },
     { $set: { lastSentAt: new Date(Date.now() - 61000) } }
   );
 
@@ -891,145 +936,337 @@ async function until(check) {
   assert.fail("Timed out");
 }
 
-test("forgot password is refused without real SMS credentials", async () => {
-  const mobile = "9000000002";
+test("accounts: register without a mobile number, login by email, older accounts still work", async () => {
+  const signUp = (body) => post("register", { password: "password1", ...body });
 
-  for (const provider of ["", "console", "fast2sms", "constructor"]) {
-    process.env.OTP_PROVIDER = provider;
-    const refused = await post("forgot-password", { mobile });
+  // Username, email and password only: any number of accounts
+  for (const name of ["nomobile1", "nomobile2", "nomobile3"]) {
+    const made = await signUp({ username: name, email: ` ${name.toUpperCase()}@Example.com ` });
+    assert.equal(made.status, 201, JSON.stringify(made.data));
+    assert.equal(made.data.user.mobile, "");
+    assert.equal(made.data.user.email, `${name}@example.com`);
+    assert.ok(!(await User.findOne({ username: name }).lean()).mobile);
+  }
+
+  // Two sign-ups with one email at the same moment: the database index
+  // lets only one through
+  const race = await Promise.all(
+    ["racer1", "racer2"].map((username) =>
+      signUp({ username, email: "race@example.com" })
+    )
+  );
+  assert.deepEqual(race.map(({ status }) => status).sort(), [201, 409]);
+  assert.equal(await User.countDocuments({ email: "race@example.com" }), 1);
+
+  // Login by username or email, in any letter case
+  const login = (username, password = "password1") =>
+    post("login", { username, password });
+  assert.equal((await login("nomobile1")).status, 200);
+  assert.equal((await login("NoMobile2@EXAMPLE.com")).status, 200);
+  assert.equal((await login("nomobile2@example.com", "wrong-pass")).status, 401);
+  assert.equal((await login("ghost@example.com")).status, 401);
+
+  // An account made before these changes: a mobile number and no email
+  const hash = await require("bcryptjs").hash("password1", 4);
+  await User.collection.insertOne({
+    username: "olduser",
+    mobile: "9400000001",
+    passwordHash: hash,
+    role: "customer",
+    isActive: true,
+    passwordChangedAt: null
+  });
+  assert.equal((await login("olduser")).status, 200);
+  const old = await login("9400000001");
+  assert.equal(old.status, 200);
+  assert.equal(old.data.user.email, "");
+
+  // It adds an email in Edit Profile, and keeps its number
+  const patch = (body) =>
+    api("PATCH", "/api/auth/me", {
+      token: old.data.token,
+      body: { currentPassword: "password1", ...body }
+    });
+  assert.equal((await patch({ email: "nomobile1@example.com" })).status, 409);
+  assert.equal((await patch({ email: "bad" })).status, 400);
+  const added = await patch({ email: "OldUser@Example.com" });
+  assert.equal(added.data.user.email, "olduser@example.com");
+  assert.equal(added.data.user.mobile, "9400000001");
+  assert.equal((await login("olduser@example.com")).status, 200);
+
+  // The email cannot be removed; the mobile number can
+  assert.equal((await patch({ email: "" })).status, 400);
+  assert.equal((await patch({ mobile: "" })).data.user.mobile, "");
+  assert.equal((await patch({})).data.user.email, "olduser@example.com");
+  assert.equal((await patch({ mobile: "9400000001" })).data.user.mobile, "9400000001");
+  assert.equal((await patch({ mobile: "123" })).status, 400);
+});
+
+test("users: the old unique mobile index is replaced, nothing else changes", async () => {
+  const real = { indexes: User.collection.indexes, dropIndex: User.collection.dropIndex };
+  const realCreate = User.createIndexes;
+  const dropped = [];
+  let created = 0;
+  const run = async (indexes) => {
+    dropped.length = 0;
+    created = 0;
+    User.collection.indexes = async () => indexes;
+    User.collection.dropIndex = async (name) => dropped.push(name);
+    User.createIndexes = async () => (created += 1);
+    await User.upgradeIndexes();
+  };
+  const realLog = console.log;
+  console.log = () => {};
+
+  try {
+    // Before: required mobile with a plain unique index
+    await run([
+      { name: "_id_", key: { _id: 1 } },
+      { name: "mobile_1", key: { mobile: 1 }, unique: true }
+    ]);
+    assert.deepEqual(dropped, ["mobile_1"]);
+    assert.equal(created, 1);
+
+    // Already upgraded: nothing is dropped
+    await run([
+      { name: "_id_", key: { _id: 1 } },
+      {
+        name: "mobile_1",
+        key: { mobile: 1 },
+        unique: true,
+        partialFilterExpression: { mobile: { $type: "string" } }
+      }
+    ]);
+    assert.deepEqual(dropped, []);
+    assert.equal(created, 1);
+  } finally {
+    Object.assign(User.collection, real);
+    User.createIndexes = realCreate;
+    console.log = realLog;
+  }
+
+  // The model asks for partial unique indexes on email and mobile
+  const wanted = User.schema.indexes().map(([key, options]) => [key, options]);
+  for (const field of ["email", "mobile"]) {
+    assert.ok(
+      wanted.some(
+        ([key, options]) =>
+          key[field] === 1 &&
+          options.unique &&
+          options.partialFilterExpression?.[field]?.$type === "string"
+      ),
+      field
+    );
+  }
+});
+
+test("forgot password is refused without SMTP settings", async () => {
+  for (const name of ["SMTP_HOST", "SMTP_USER", "SMTP_PASS"]) {
+    useSmtp();
+    delete process.env[name];
+    const refused = await post("forgot-password", {
+      email: "nobody@example.com"
+    });
     assert.equal(refused.status, 503);
     assert.match(refused.data.message, /contact the shop/);
   }
 
-  assert.equal(outside.sms.length, 0);
+  assert.equal(mailbox.sent.length, 0);
 });
 
-test("password reset: full flow", async () => {
-  useFast2Sms();
+test("password reset: full flow by email", async () => {
+  useSmtp();
+  const email = "reset1@example.com";
   const mobile = "9100000001";
-  const oldToken = await register("reset1", mobile);
+  const oldToken = await registerWithEmail("reset1", mobile, email);
 
-  assert.equal(
-    (await post("forgot-password", { mobile: "123" })).status,
-    400
-  );
-  assert.equal(
-    (await post("forgot-password", { mobile: { $ne: "" } })).status,
-    400
-  );
-  const sent = await post("forgot-password", { mobile });
+  // Bad input
+  for (const body of [{}, { email: "123" }, { email: { $ne: "" } }]) {
+    assert.equal((await post("forgot-password", body)).status, 400);
+  }
+
+  // 1. A registered email receives an OTP
+  const sent = await post("forgot-password", { email: "Reset1@Example.com" });
   assert.equal(sent.status, 200);
+  assert.equal(sent.data.expiresIn, 300);
+  assert.equal(sent.data.resendIn, 60);
+  assert.equal(lastMail().to, email);
+  assert.equal(lastMail().from, SMTP.EMAIL_FROM);
   assert.match(lastOtp(), /^\d{6}$/);
-  assert.equal(outside.sms.at(-1).body.mobile, mobile);
-  assert.equal(outside.sms.at(-1).headers.Authorization, "sms-key");
-  assert.ok(!JSON.stringify(sent.data).includes(lastOtp()));
 
-  // Only a hash is saved
-  const saved = await PasswordReset.findOne({ mobile }).lean();
+  // The email: app name, OTP, expiry and a security warning
+  for (const part of ["text", "html"]) {
+    assert.match(lastMail()[part], /SmartPrint/);
+    assert.ok(lastMail()[part].includes(lastOtp()));
+    assert.match(lastMail()[part], /5 minutes/);
+    assert.match(lastMail()[part], /never ask for this OTP/);
+  }
+  assert.equal(mailbox.settings.at(-1).requireTLS, true);
+
+  // The OTP is never in the answer, and only a hash is saved
+  assert.ok(!JSON.stringify(sent.data).includes(lastOtp()));
+  const saved = await PasswordReset.findOne({ email }).lean();
   assert.ok(!JSON.stringify(saved).includes(lastOtp()));
   assert.equal(
     Math.round((saved.otpExpiresAt - saved.lastSentAt) / 60000),
     5
   );
 
-  const wrong = await post("verify-reset-otp", { mobile, otp: wrongOtp() });
+  // 4. A wrong OTP
+  const wrong = await post("verify-reset-otp", { email, otp: wrongOtp() });
   assert.equal(wrong.status, 400);
-  assert.match(wrong.data.message, /4 attempts left/);
-
-  const verified = await post("verify-reset-otp", { mobile, otp: lastOtp() });
-  assert.equal(verified.status, 200);
-  const { resetToken } = verified.data;
-
-  // An OTP works once
+  assert.match(wrong.data.message, /Incorrect OTP\. 4 attempts left/);
   assert.equal(
-    (await post("verify-reset-otp", { mobile, otp: lastOtp() })).status,
+    (await post("verify-reset-otp", { email, otp: "12ab" })).status,
     400
   );
 
-  // Password rules, and tokens that are not real
+  // A reset without a verified OTP is impossible
+  assert.equal(
+    (await post("reset-password", { newPassword: STRONG })).status,
+    400
+  );
+
+  // 3. The right OTP
+  const verified = await post("verify-reset-otp", { email, otp: lastOtp() });
+  assert.equal(verified.status, 200);
+  const { resetToken } = verified.data;
+  assert.match(resetToken, /^[a-f0-9]{64}$/);
+
+  // 12. An OTP works once
+  assert.equal(
+    (await post("verify-reset-otp", { email, otp: lastOtp() })).status,
+    400
+  );
+
+  // Password strength, and tokens that are not real
   const reset = (token, newPassword) =>
     post("reset-password", { resetToken: token, newPassword });
-  assert.equal((await reset(resetToken, "short")).status, 400);
-  assert.equal((await reset("guess", "new-password")).status, 400);
-  assert.equal((await reset({ $ne: null }, "new-password")).status, 400);
-  assert.equal((await reset(undefined, "new-password")).status, 400);
 
-  // Tokens count in whole seconds
-  await new Promise((resolve) => setTimeout(resolve, 1100));
-  assert.equal((await reset(resetToken, "new-password")).status, 200);
-  assert.equal((await reset(resetToken, "other-password")).status, 400);
-
-  const login = (password) => post("login", { username: mobile, password });
-  assert.equal((await login("password1")).status, 401);
-  assert.equal((await login("new-password")).status, 200);
-
-  const { passwordHash } = await User.findOne({ mobile }).select(
-    "+passwordHash"
+  for (const weak of [
+    "Sh@1",
+    "newpass@123",
+    "NEWPASS@123",
+    "NewPass@abc",
+    "NewPass1234",
+    `Aa1@${"x".repeat(80)}`
+  ]) {
+    assert.equal((await reset(resetToken, weak)).status, 400, weak);
+  }
+  assert.match(
+    (await reset(resetToken, "newpass123")).data.message,
+    /an uppercase letter, a special character/
   );
-  assert.match(passwordHash, /^\$2/);
+  assert.equal((await reset("guess", STRONG)).status, 400);
+  assert.equal((await reset("f".repeat(64), STRONG)).status, 400);
+  assert.equal((await reset({ $ne: null }, STRONG)).status, 400);
+  assert.equal((await reset(undefined, STRONG)).status, 400);
 
-  // The old login stopped working
+  // The old password again is refused, and does not use up the token
+  await User.updateOne(
+    { mobile },
+    { $set: { passwordHash: await require("bcryptjs").hash("Old@Pass1", 4) } }
+  );
+  const same = await reset(resetToken, "Old@Pass1");
+  assert.equal(same.status, 400);
+  assert.match(same.data.message, /different/);
+
+  // 8. Tokens count in whole seconds
+  await new Promise((resolve) => setTimeout(resolve, 1100));
+  const done = await reset(resetToken, STRONG);
+  assert.equal(done.status, 200);
+  assert.match(done.data.message, /Password reset successful/);
+
+  // 12. The reset token works once
+  assert.equal((await reset(resetToken, "Other@Pass1")).status, 400);
+
+  // 10, 11. Only the new password logs in
+  const login = (password) => post("login", { username: mobile, password });
+  assert.equal((await login("Old@Pass1")).status, 401);
+  assert.equal((await login("password1")).status, 401);
+  assert.equal((await login(STRONG)).status, 200);
+
+  const user = await User.findOne({ mobile }).select("+passwordHash");
+  assert.match(user.passwordHash, /^\$2/);
+  assert.ok(!user.passwordHash.includes(STRONG));
+
+  // Everything is cleared
+  const after = await PasswordReset.findOne({ email }).lean();
+  assert.equal(after.otpHash, null);
+  assert.equal(after.resetTokenHash, null);
+
+  // Devices logged in with the old password are logged out
   assert.equal(
     (await api("GET", "/api/auth/me", { token: oldToken })).status,
     401
   );
 });
 
-test("password reset: cooldown, hourly limit, expiry and wrong attempts", async () => {
-  useFast2Sms();
-  const mobile = "9100000002";
-  await register("reset2", mobile);
-  const send = () => post("forgot-password", { mobile });
-  const verify = (otp) => post("verify-reset-otp", { mobile, otp });
+test("password reset: resend, cooldown, hourly limit, expiry and wrong attempts", async () => {
+  useSmtp();
+  const email = "reset2@example.com";
+  await registerWithEmail("reset2", "9100000002", email);
+  const send = () => post("forgot-password", { email });
+  const resend = () => post("resend-reset-otp", { email });
+  const verify = (otp) => post("verify-reset-otp", { email, otp });
 
-  // Two taps at the same moment send one SMS
-  const before = outside.sms.length;
+  // Two taps at the same moment send one email
+  const before = mailbox.sent.length;
   const both = await Promise.all([send(), send()]);
   assert.deepEqual(both.map(({ status }) => status).sort(), [200, 429]);
-  assert.equal(outside.sms.length, before + 1);
+  assert.equal(mailbox.sent.length, before + 1);
 
-  const early = await send();
+  // Resend waits for the cooldown
+  const early = await resend();
   assert.equal(early.status, 429);
   assert.ok(early.data.retryAfter > 50 && early.data.retryAfter <= 60);
+  assert.equal(early.headers.get("retry-after"), String(early.data.retryAfter));
 
-  // Expired
+  // 5. Expired
   await PasswordReset.updateOne(
-    { mobile },
+    { email },
     { $set: { otpExpiresAt: new Date(Date.now() - 1) } }
   );
-  assert.match((await verify(lastOtp())).data.message, /expired/);
+  const expiredOtp = await verify(lastOtp());
+  assert.equal(expiredOtp.status, 400);
+  assert.match(expiredOtp.data.message, /expired/);
 
-  // A new OTP replaces the old one
-  const first = lastOtp();
-  await passCooldown(mobile);
-  assert.equal((await send()).status, 200);
-  if (first !== lastOtp()) assert.equal((await verify(first)).status, 400);
+  // 6, 7. Resend gives a new OTP, and the old one stops working
+  let first;
+  do {
+    first = lastOtp();
+    await passCooldown(email);
+    assert.equal((await resend()).status, 200);
+  } while (first === lastOtp());
+  assert.equal(lastMail().to, email);
+  assert.equal((await verify(first)).status, 400);
 
   // After five wrong attempts even the right OTP is refused
-  for (let i = 0; i < 5; i += 1) await verify(wrongOtp());
+  for (let i = 0; i < 4; i += 1) await verify(wrongOtp());
   assert.equal((await verify(lastOtp())).status, 400);
 
-  // Five messages an hour, then a wait
-  for (let i = 0; i < 3; i += 1) {
-    await passCooldown(mobile);
+  // Five emails an hour, then a wait
+  const sentThisHour = (await PasswordReset.findOne({ email })).sentCount;
+  for (let i = sentThisHour; i < 5; i += 1) {
+    await passCooldown(email);
     assert.equal((await send()).status, 200);
   }
-  await passCooldown(mobile);
-  const limited = await send();
+  await passCooldown(email);
+  const limited = await resend();
   assert.equal(limited.status, 429);
   assert.ok(limited.data.retryAfter > 3000);
 
   // An expired reset token is refused
   const { data } = await verify(lastOtp());
   await PasswordReset.updateOne(
-    { mobile },
+    { email },
     { $set: { resetExpiresAt: new Date(Date.now() - 1) } }
   );
   assert.equal(
     (
       await post("reset-password", {
         resetToken: data.resetToken,
-        newPassword: "new-password"
+        newPassword: STRONG
       })
     ).status,
     400
@@ -1037,27 +1274,28 @@ test("password reset: cooldown, hourly limit, expiry and wrong attempts", async 
 });
 
 test("password reset does not reveal who has an account", async () => {
-  useFast2Sms();
-  const real = "9100000010";
-  const unknown = "9199999999";
-  const inactive = "9100000011";
-  await register("hidden1", real);
-  await register("hidden2", inactive);
-  await User.updateOne({ mobile: inactive }, { isActive: false });
+  useSmtp();
+  const real = "hidden1@example.com";
+  const unknown = "nobody-here@example.com";
+  const inactive = "hidden2@example.com";
+  await registerWithEmail("hidden1", "9100000010", real);
+  await registerWithEmail("hidden2", "9100000011", inactive);
+  await User.updateOne({ email: inactive }, { isActive: false });
 
-  const before = outside.sms.length;
+  const before = mailbox.sent.length;
   const answers = [];
 
-  for (const mobile of [real, unknown, inactive]) {
+  // 2. Every address gets the same answers
+  for (const email of [real, unknown, inactive]) {
     const steps = [
-      await post("forgot-password", { mobile }),
-      await post("forgot-password", { mobile }),
-      await post("verify-reset-otp", { mobile, otp: "000000" })
+      await post("forgot-password", { email }),
+      await post("resend-reset-otp", { email }),
+      await post("verify-reset-otp", { email, otp: "000000" })
     ];
     answers.push(
       steps.map(({ status, data }) => [
         status,
-        data.message.replace(mobile.slice(-4), "NNNN"),
+        data.message.replace(/to \S+@example\.com/, "to ADDRESS"),
         Object.keys(data)
       ])
     );
@@ -1066,66 +1304,69 @@ test("password reset does not reveal who has an account", async () => {
   assert.deepEqual(answers[1], answers[0]);
   assert.deepEqual(answers[2], answers[0]);
   assert.equal(answers[0][0][0], 200);
+  assert.match(answers[0][0][1], /If an account uses this email/);
 
-  // Only the real account received an SMS
-  assert.equal(outside.sms.length, before + 1);
-  assert.equal(outside.sms.at(-1).body.mobile, real);
+  // Only the real account received an email
+  assert.equal(mailbox.sent.length, before + 1);
+  assert.equal(lastMail().to, real);
 
-  // The same when the SMS service is down
-  outside.smsWorks = false;
+  // The same when the email service is down
+  mailbox.works = false;
   const realError = console.error;
   console.error = () => {};
 
   try {
-    for (const mobile of [real, unknown]) {
-      await passCooldown(mobile);
-      assert.equal((await post("forgot-password", { mobile })).status, 502);
+    for (const email of [real, unknown]) {
+      await passCooldown(email);
+      assert.equal((await post("forgot-password", { email })).status, 502);
     }
   } finally {
     console.error = realError;
-    outside.smsWorks = true;
+    mailbox.works = true;
   }
 });
 
-test("password reset: SMS failures are reported and nothing secret is logged", async () => {
-  useFast2Sms();
-  const mobile = "9100000003";
-  await register("reset3", mobile);
+test("password reset: email failures are reported and nothing secret is logged", async () => {
+  useSmtp();
+  const email = "reset3@example.com";
+  await registerWithEmail("reset3", "9100000003", email);
 
   const logs = [];
   const realError = console.error;
   console.error = (...parts) => logs.push(parts.join(" "));
-  outside.smsWorks = false;
+  mailbox.works = false;
+
+  // The OTP that would have been sent
+  let attempted;
+  const realRandomInt = crypto.randomInt;
+  crypto.randomInt = (...args) => (attempted = realRandomInt(...args));
 
   try {
-    assert.equal((await post("forgot-password", { mobile })).status, 502);
+    const failed = await post("forgot-password", { email });
+    assert.equal(failed.status, 502);
+    assert.match(failed.data.message, /Unable to send the OTP email/);
   } finally {
+    crypto.randomInt = realRandomInt;
     console.error = realError;
-    outside.smsWorks = true;
+    mailbox.works = true;
   }
 
   assert.equal(logs.length, 1);
-  for (const secret of [lastOtp(), mobile, "sms-key"]) {
+  assert.match(logs[0], /EAUTH/);
+  for (const secret of [String(attempted), email, SMTP.SMTP_PASS]) {
     assert.ok(!logs[0].includes(secret));
   }
 
   // The OTP that was never delivered does not work
   assert.equal(
-    (await post("verify-reset-otp", { mobile, otp: lastOtp() })).status,
+    (await post("verify-reset-otp", { email, otp: String(attempted) })).status,
     400
   );
 
-  // No waiting after a failure, and MSG91 works too
-  Object.assign(process.env, {
-    OTP_PROVIDER: "msg91",
-    MSG91_AUTH_KEY: "key",
-    MSG91_TEMPLATE_ID: "t1"
-  });
-  assert.equal((await post("forgot-password", { mobile })).status, 200);
-  const [recipient] = outside.sms.at(-1).body.recipients;
-  assert.equal(recipient.mobiles, `91${mobile}`);
+  // No waiting after a failure
+  assert.equal((await post("forgot-password", { email })).status, 200);
   assert.equal(
-    (await post("verify-reset-otp", { mobile, otp: recipient.OTP })).status,
+    (await post("verify-reset-otp", { email, otp: lastOtp() })).status,
     200
   );
 });

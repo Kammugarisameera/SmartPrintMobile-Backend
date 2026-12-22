@@ -16,18 +16,26 @@ function createStore() {
 
   const getCollection = (name) => {
     if (!collections.has(name)) {
-      collections.set(name, { documents: [], unique: ["_id"] });
+      collections.set(name, {
+        documents: [],
+        unique: ["_id"],
+        // Sparse or partial unique indexes: documents without a value are
+        // not compared
+        optional: new Set()
+      });
     }
 
     return collections.get(name);
   };
 
-  const findDuplicate = ({ documents, unique }, document) =>
-    unique.find((field) =>
-      documents.some(
-        (other) =>
-          other !== document && toKey(other[field]) === toKey(document[field])
-      )
+  const findDuplicate = ({ documents, unique, optional }, document) =>
+    unique.find(
+      (field) =>
+        !(optional.has(field) && document[field] == null) &&
+        documents.some(
+          (other) =>
+            other !== document && toKey(other[field]) === toKey(document[field])
+        )
     );
 
   const duplicateError = (field, index = 0) => ({
@@ -126,7 +134,14 @@ function createStore() {
       const collection = getCollection(command.createIndexes);
 
       for (const index of command.indexes) {
-        if (index.unique) collection.unique.push(Object.keys(index.key)[0]);
+        if (!index.unique) continue;
+
+        const field = Object.keys(index.key)[0];
+
+        collection.unique.push(field);
+        if (index.sparse || index.partialFilterExpression) {
+          collection.optional.add(field);
+        }
       }
 
       return {};

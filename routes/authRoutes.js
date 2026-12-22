@@ -35,6 +35,11 @@ const limitReset = (limit, options) =>
 
 router.post("/forgot-password", limitReset(30), passwordReset.forgotPassword);
 router.post(
+  "/resend-reset-otp",
+  limitReset(30),
+  passwordReset.resendResetOtp
+);
+router.post(
   "/verify-reset-otp",
   limitReset(50, { skipSuccessfulRequests: true }),
   passwordReset.verifyResetOtp

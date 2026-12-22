@@ -1,10 +1,10 @@
 const mongoose = require("mongoose");
 
-// One document per mobile number, also for numbers without an account, so
-// both behave the same. Only hashes are saved, never the OTP itself.
+// One document per email address, also for addresses without an account, so
+// both behave the same. Only hashes are saved, never the OTP or the token.
 const passwordResetSchema = new mongoose.Schema(
   {
-    mobile: { type: String, required: true, unique: true },
+    email: { type: String, required: true, unique: true },
 
     // Set after a correct OTP
     user: {
@@ -29,8 +29,8 @@ const passwordResetSchema = new mongoose.Schema(
     // MongoDB deletes old documents by itself
     purgeAt: { type: Date, default: null }
   },
-  // A new name: the first version had one document per account
-  { collection: "password_otps" }
+  // A new name: earlier versions had one document per mobile number
+  { collection: "password_reset_emails" }
 );
 
 passwordResetSchema.index({ purgeAt: 1 }, { expireAfterSeconds: 0 });

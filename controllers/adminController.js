@@ -54,7 +54,7 @@ exports.createFirstAdmin = async (req, res) => {
 
 const findOrders = (filter) =>
   Order.find(filter)
-    .populate("customer", "username mobile")
+    .populate("customer", "username mobile email")
     .sort({ createdAt: -1 });
 
 // Get all orders
@@ -107,7 +107,7 @@ exports.updateOrderStatus = async (req, res) => {
       $unset: { pickupOtpHash: 1 }
     },
     { returnDocument: "after" }
-  ).populate("customer", "username mobile");
+  ).populate("customer", "username mobile email");
 
   if (!updated) {
     throw new HttpError(409, "This order just changed. Please refresh.");
@@ -252,7 +252,7 @@ exports.getDashboard = async (req, res) => {
 exports.getCustomers = async (req, res) => {
   const [customers, totals] = await Promise.all([
     User.find({ role: "customer" })
-      .select("username mobile isActive createdAt")
+      .select("username mobile email isActive createdAt")
       .sort({ createdAt: -1 })
       .lean(),
     Order.aggregate([

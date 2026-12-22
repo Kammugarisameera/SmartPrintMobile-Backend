@@ -141,7 +141,8 @@ exports.createPayment = async (req, res) => {
       paymentOrder: session.paymentOrder,
       customer: {
         name: req.user.username,
-        contact: req.user.mobile
+        email: req.user.email || "",
+        contact: req.user.mobile || ""
       }
     });
   } catch (error) {
@@ -233,7 +234,7 @@ exports.syncPayment = async (req, res) => {
   }
 
   res.json(
-    await Order.findById(order._id).populate("customer", "username mobile")
+    await Order.findById(order._id).populate("customer", "username mobile email")
   );
 };
 

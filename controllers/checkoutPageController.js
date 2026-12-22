@@ -39,7 +39,7 @@ async function findOrderByPageToken(token) {
 
   const order = await Order.findById(data.orderId).populate(
     "customer",
-    "username mobile"
+    "username mobile email"
   );
 
   if (!order) throw new HttpError(404, "Order not found");
@@ -190,6 +190,7 @@ exports.showCheckoutPage = async (req, res) => {
         description: label,
         prefill: {
           name: order.customer?.username || "",
+          email: order.customer?.email || "",
           contact: order.customer?.mobile || ""
         },
         theme: { color: "#0B1F4B" }
